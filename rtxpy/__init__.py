@@ -28,6 +28,7 @@ from .mesh_store import (
 from .lod import (
     compute_lod_level,
     compute_lod_distances,
+    LODBudgetController,
     simplify_mesh,
     build_lod_chain,
 )

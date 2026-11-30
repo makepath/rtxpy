@@ -118,15 +118,7 @@ class TerrainLODManager:
                         + (tile_size * pixel_spacing_y) ** 2)
         self._tile_half_diag_sq = tile_diag_sq * 0.25
         self._tile_half_diag = np.sqrt(tile_diag_sq * 0.25)
-        self._lod_distances = compute_lod_distances(
-            np.sqrt(tile_diag_sq), factor=lod_distance_factor,
-            max_lod=max_lod)
-        max_dist = (self._lod_distances[-1] * 3.0
-                    if self._lod_distances else float('inf'))
-        self._max_dist_sq = max_dist * max_dist
-        self._max_dist = max_dist
-        self._streaming_max_dist = (self._lod_distances[-1] * 1.5
-                                    if self._lod_distances else max_dist)
+        self._apply_lod_distance_factor(lod_distance_factor)
         # Tile world-space dimensions (for streaming radius computation)
         self._tile_world_x = tile_size * abs(pixel_spacing_x)
         self._tile_world_y = tile_size * abs(pixel_spacing_y)
@@ -290,6 +282,40 @@ class TerrainLODManager:
             self._tile_lods.clear()
             if self._hf_enabled:
                 self._hf_dirty = True
+
+    @property
+    def lod_distance_factor(self):
+        """Current multiplier on the tile diagonal for LOD transitions."""
+        return self._lod_distance_factor
+
+    def set_lod_distance_factor(self, factor):
+        """Change how far each LOD band extends.
+
+        Recomputes the LOD distance thresholds and the culling range from
+        ``factor`` and forces the next :meth:`update` to re-evaluate every
+        tile, even if the camera has not moved.  Cached tile meshes stay
+        valid — only the LOD assignment changes.  Intended to be driven by
+        :class:`rtxpy.lod.LODBudgetController`.
+
+        Parameters
+        ----------
+        factor : float
+            New ``lod_distance_factor`` (must be positive and finite).
+
+        Returns
+        -------
+        bool
+            True if the factor changed.
+        """
+        factor = float(factor)
+        if not math.isfinite(factor) or factor <= 0.0:
+            raise ValueError(
+                f"lod_distance_factor must be positive, got {factor!r}")
+        if factor == self._lod_distance_factor:
+            return False
+        self._apply_lod_distance_factor(factor)
+        self._last_update_pos = None
+        return True
 
     def set_offset(self, offset_x, offset_y):
         """Set world-space offset for tile vertices.
@@ -949,6 +975,20 @@ class TerrainLODManager:
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    def _apply_lod_distance_factor(self, factor):
+        """Derive LOD thresholds and culling distances from *factor*."""
+        self._lod_distance_factor = factor
+        tile_diag = math.sqrt((self._tile_size * self._psx) ** 2
+                              + (self._tile_size * self._psy) ** 2)
+        self._lod_distances = compute_lod_distances(
+            tile_diag, factor=factor, max_lod=self._max_lod)
+        max_dist = (self._lod_distances[-1] * 3.0
+                    if self._lod_distances else float('inf'))
+        self._max_dist_sq = max_dist * max_dist
+        self._max_dist = max_dist
+        self._streaming_max_dist = (self._lod_distances[-1] * 1.5
+                                    if self._lod_distances else max_dist)
 
     def _compute_all_roughness(self):
         """Compute roughness scale factors for all in-bounds tiles.

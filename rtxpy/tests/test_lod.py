@@ -8,6 +8,7 @@ from rtxpy.lod import (
     compute_lod_level_with_hysteresis,
     compute_lod_distances,
     compute_tile_roughness,
+    LODBudgetController,
     simplify_mesh,
     build_lod_chain,
 )
@@ -156,6 +157,140 @@ class TestComputeLodDistances:
     def test_zero_max_lod(self):
         dists = compute_lod_distances(100.0, factor=2.0, max_lod=0)
         assert dists == []
+
+
+# ---------------------------------------------------------------------------
+# LODBudgetController
+# ---------------------------------------------------------------------------
+
+class TestLODBudgetController:
+    """Tests for the frame-time driven LOD distance factor controller."""
+
+    def test_defaults(self):
+        ctrl = LODBudgetController()
+        assert ctrl.current_factor == pytest.approx(3.0)
+        assert ctrl.target_frame_time == pytest.approx(1000.0 / 30)
+        assert ctrl.ema_frame_time is None
+        assert ctrl.direction == 0
+
+    def test_first_sample_seeds_ema(self):
+        ctrl = LODBudgetController(target_fps=30)
+        ctrl.update(40.0)
+        assert ctrl.ema_frame_time == pytest.approx(40.0)
+
+    def test_ema_smoothing(self):
+        ctrl = LODBudgetController(target_fps=30, alpha=0.25)
+        ctrl.update(40.0)
+        ctrl.update(80.0)
+        assert ctrl.ema_frame_time == pytest.approx(0.25 * 80.0 + 0.75 * 40.0)
+
+    def test_slow_frames_reduce_factor(self):
+        ctrl = LODBudgetController(target_fps=30, initial_factor=3.0)
+        f = ctrl.update(100.0)
+        assert f < 3.0
+        assert ctrl.direction == -1
+
+    def test_fast_frames_increase_factor(self):
+        ctrl = LODBudgetController(target_fps=30, initial_factor=3.0)
+        f = ctrl.update(5.0)
+        assert f > 3.0
+        assert ctrl.direction == 1
+
+    def test_dead_band_holds_factor(self):
+        target = 1000.0 / 30
+        for ft in (target, target * 1.09, target * 0.91):
+            ctrl = LODBudgetController(target_fps=30, dead_band=0.1,
+                                       initial_factor=3.0)
+            assert ctrl.update(ft) == 3.0
+            assert ctrl.direction == 0
+
+    def test_step_proportional_to_error(self):
+        small = LODBudgetController(target_fps=30, step_scale=0.02)
+        large = LODBudgetController(target_fps=30, step_scale=0.02)
+        target = small.target_frame_time
+        small.update(target * 1.5)
+        large.update(target * 2.0)
+        assert large.current_factor < small.current_factor < 3.0
+        # step = step_scale * relative error
+        assert small.current_factor == pytest.approx(3.0 * (1 - 0.02 * 0.5))
+        assert large.current_factor == pytest.approx(3.0 * (1 - 0.02 * 1.0))
+
+    def test_step_clamped_per_frame(self):
+        ctrl = LODBudgetController(target_fps=30, step_scale=1.0,
+                                   max_step=0.05, initial_factor=3.0)
+        ctrl.update(1000.0)  # 30x over budget
+        assert ctrl.current_factor == pytest.approx(3.0 * 0.95)
+
+    def test_factor_respects_min(self):
+        ctrl = LODBudgetController(target_fps=30, min_factor=2.5,
+                                   initial_factor=3.0)
+        for _ in range(500):
+            ctrl.update(500.0)
+        assert ctrl.current_factor == pytest.approx(2.5)
+        # Pinned at the floor: no further change is reported
+        assert ctrl.direction == 0
+
+    def test_factor_respects_max(self):
+        ctrl = LODBudgetController(target_fps=30, max_factor=4.0,
+                                   initial_factor=3.0)
+        for _ in range(500):
+            ctrl.update(1.0)
+        assert ctrl.current_factor == pytest.approx(4.0)
+
+    def test_initial_factor_clamped(self):
+        assert LODBudgetController(initial_factor=50.0,
+                                   max_factor=10.0).current_factor == 10.0
+        assert LODBudgetController(initial_factor=0.1,
+                                   min_factor=1.0).current_factor == 1.0
+
+    @pytest.mark.parametrize("bad", [0.0, -5.0, float('nan'), float('inf')])
+    def test_invalid_samples_ignored(self, bad):
+        ctrl = LODBudgetController(initial_factor=3.0)
+        assert ctrl.update(bad) == 3.0
+        assert ctrl.ema_frame_time is None
+
+    def test_disabled_tracks_ema_but_holds_factor(self):
+        ctrl = LODBudgetController(target_fps=30, initial_factor=3.0)
+        ctrl.update(100.0)
+        held = ctrl.current_factor
+        ctrl.enabled = False
+        for _ in range(20):
+            assert ctrl.update(100.0) == held
+        assert ctrl.ema_frame_time == pytest.approx(100.0)
+        assert ctrl.direction == 0
+        # Re-enabling resumes from the held value, not the default
+        ctrl.enabled = True
+        assert ctrl.update(100.0) < held
+
+    def test_converges_into_dead_band(self):
+        # Simulated renderer: cost grows with the area covered by fine
+        # LOD bands, i.e. with factor squared.  60 fps target.
+        ctrl = LODBudgetController(target_fps=60, initial_factor=8.0)
+
+        def frame_ms(factor):
+            return 1.5 * factor * factor
+
+        for _ in range(2000):
+            ctrl.update(frame_ms(ctrl.current_factor))
+        target = ctrl.target_frame_time
+        assert abs(frame_ms(ctrl.current_factor) - target) <= 0.1 * target * 1.01
+        assert ctrl.current_factor < 8.0
+
+    @pytest.mark.parametrize("kwargs", [
+        {'target_fps': 0},
+        {'target_fps': -30},
+        {'min_factor': 0.0},
+        {'min_factor': 5.0, 'max_factor': 4.0},
+        {'alpha': 0.0},
+        {'alpha': 1.5},
+        {'dead_band': 1.0},
+        {'dead_band': -0.1},
+        {'step_scale': -0.01},
+        {'max_step': 1.0},
+    ])
+    def test_invalid_parameters(self, kwargs):
+        with pytest.raises(ValueError):
+            LODBudgetController(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -1874,3 +2009,103 @@ class TestTileCallbacks:
         # Should not raise
         mgr.update(np.array([128, 128, 100]), rtx, force=True)
         mgr.update(np.array([10000, 10000, 0]), rtx, force=True)
+
+
+# ---------------------------------------------------------------------------
+# TerrainLODManager.set_lod_distance_factor
+# ---------------------------------------------------------------------------
+
+class TestTerrainLODManagerDistanceFactor:
+    """Runtime adjustment of the LOD distance factor (budget hook)."""
+
+    def _make_terrain(self, H=512, W=512):
+        y = np.linspace(0, 100, H, dtype=np.float32)
+        x = np.linspace(0, 100, W, dtype=np.float32)
+        return y[:, None] + x[None, :]
+
+    def test_property_reports_constructor_value(self):
+        mgr = TerrainLODManager(self._make_terrain(), tile_size=128,
+                                lod_distance_factor=2.5)
+        assert mgr.lod_distance_factor == 2.5
+
+    def test_thresholds_match_fresh_manager(self):
+        terrain = self._make_terrain()
+        mgr = TerrainLODManager(terrain, tile_size=128,
+                                pixel_spacing_x=2.0, pixel_spacing_y=3.0,
+                                lod_distance_factor=3.0)
+        assert mgr.set_lod_distance_factor(5.0)
+        fresh = TerrainLODManager(terrain, tile_size=128,
+                                  pixel_spacing_x=2.0, pixel_spacing_y=3.0,
+                                  lod_distance_factor=5.0)
+        assert mgr.lod_distance_factor == 5.0
+        assert mgr._lod_distances == pytest.approx(fresh._lod_distances)
+        assert mgr._max_dist == pytest.approx(fresh._max_dist)
+        assert mgr._max_dist_sq == pytest.approx(fresh._max_dist_sq)
+        assert mgr._streaming_max_dist == pytest.approx(
+            fresh._streaming_max_dist)
+
+    def test_same_factor_is_noop(self):
+        terrain = self._make_terrain(128, 128)
+        rtx = _FakeRTX()
+        mgr = TerrainLODManager(terrain, tile_size=64,
+                                lod_distance_factor=3.0)
+        mgr.update(np.array([64, 64, 0]), rtx, force=True)
+        assert not mgr.set_lod_distance_factor(3.0)
+        # Still throttled by the movement threshold
+        assert not mgr.update(np.array([64, 64, 0]), rtx)
+
+    def test_new_factor_reevaluates_without_camera_motion(self):
+        terrain = self._make_terrain()
+        rtx = _FakeRTX()
+        mgr = TerrainLODManager(terrain, tile_size=128,
+                                max_lod=3, lod_distance_factor=1.0)
+        mgr.per_tick_build_limit = 100
+        cam = np.array([0, 0, 0])
+        mgr.update(cam, rtx, force=True)
+        coarse = mgr.tile_lods
+        assert coarse[(3, 3)] > 0
+
+        # Push LOD transitions far out: every tile should now get full
+        # detail on the next update, with the camera standing still.
+        assert mgr.set_lod_distance_factor(50.0)
+        assert mgr.update(cam, rtx)
+        fine = mgr.tile_lods
+        assert all(lod == 0 for lod in fine.values())
+        assert len(fine) == mgr.n_tiles
+
+    def test_smaller_factor_coarsens_lod(self):
+        terrain = self._make_terrain()
+        rtx = _FakeRTX()
+        mgr = TerrainLODManager(terrain, tile_size=128,
+                                max_lod=3, lod_distance_factor=50.0)
+        mgr.per_tick_build_limit = 100
+        cam = np.array([0, 0, 0])
+        mgr.update(cam, rtx, force=True)
+        assert all(lod == 0 for lod in mgr.tile_lods.values())
+
+        mgr.set_lod_distance_factor(0.5)
+        mgr.update(cam, rtx)
+        assert max(mgr.tile_lods.values()) > 0
+
+    @pytest.mark.parametrize("bad", [0.0, -1.0, float('nan'), float('inf')])
+    def test_rejects_invalid_factor(self, bad):
+        mgr = TerrainLODManager(self._make_terrain(128, 128), tile_size=64,
+                                lod_distance_factor=3.0)
+        with pytest.raises(ValueError):
+            mgr.set_lod_distance_factor(bad)
+        assert mgr.lod_distance_factor == 3.0
+
+    def test_controller_drives_manager(self):
+        terrain = self._make_terrain()
+        rtx = _FakeRTX()
+        mgr = TerrainLODManager(terrain, tile_size=128,
+                                max_lod=3, lod_distance_factor=3.0)
+        ctrl = LODBudgetController(target_fps=30,
+                                   initial_factor=mgr.lod_distance_factor)
+        mgr.update(np.array([0, 0, 0]), rtx, force=True)
+        before = list(mgr._lod_distances)
+        # Over budget: thresholds should pull in toward the camera
+        for _ in range(10):
+            mgr.set_lod_distance_factor(ctrl.update(80.0))
+        assert mgr.lod_distance_factor == ctrl.current_factor
+        assert all(a < b for a, b in zip(mgr._lod_distances, before))
